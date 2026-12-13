@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 
+from controller.src.database import Database
 from journal_node.src.journal import JournalEngine
 from standby_controller.src.database import StandbyDatabase
 from standby_controller.src.checkpoint import FSImageManager
@@ -110,7 +111,7 @@ class TestHAAndJournaling(unittest.TestCase):
         self.assertIn("w1", chunks[0]["replicas"])
         self.assertIn("w2", chunks[0]["replicas"])
 
-        # 4. Apply OP_UPDATE_METADATA
+        # 4. Apply OP_UPDATE_METADATA (add/update and remove key via null)
         self.standby_db.apply_edit(
             "OP_UPDATE_METADATA",
             {
@@ -122,6 +123,18 @@ class TestHAAndJournaling(unittest.TestCase):
         updated_obj = self.standby_db.get_object("test-obj")
         self.assertEqual(updated_obj["custom_metadata"]["rating"], 5)
         self.assertEqual(updated_obj["custom_metadata"]["album"], "vacation_2026")
+
+        self.standby_db.apply_edit(
+            "OP_UPDATE_METADATA",
+            {
+                "object_id": "test-obj",
+                "custom_metadata": {"rating": None},
+                "modified_at": "2026-11-23T12:06:00Z",
+            },
+        )
+        after_delete = self.standby_db.get_object("test-obj")
+        self.assertNotIn("rating", after_delete["custom_metadata"])
+        self.assertEqual(after_delete["custom_metadata"]["album"], "vacation_2026")
 
         # 5. Apply OP_DELETE_OBJECT
         self.standby_db.apply_edit("OP_DELETE_OBJECT", {"object_id": "test-obj"})
@@ -182,6 +195,47 @@ class TestHAAndJournaling(unittest.TestCase):
         restored_chunks = fresh_db.get_chunks_for_object("snap-obj")
         self.assertEqual(len(restored_chunks), 1)
         self.assertEqual(set(restored_chunks[0]["replicas"]), {"worker1", "worker2"})
+
+    def test_primary_database_replay_failover_edits(self):
+        primary_db_path = os.path.join(self.temp_dir, "primary_meta.db")
+        primary_db = Database(primary_db_path)
+        self.assertIsNone(primary_db.get_last_txid())
+        primary_db.set_last_txid(5)
+        self.assertEqual(primary_db.get_last_txid(), 5)
+
+        primary_db.apply_edit(
+            "OP_CREATE_OBJECT",
+            {
+                "object_id": "failover-obj",
+                "name": "failover.png",
+                "size": 2048,
+                "content_type": "image/png",
+                "created_at": "2026-12-13T06:00:00Z",
+                "checksum": "hashfailover",
+                "total_chunks": 1,
+                "custom_metadata": {"source": "standby"},
+            },
+        )
+        primary_db.apply_edit(
+            "OP_ADD_CHUNK",
+            {
+                "chunk_id": "failover-obj_chunk_0",
+                "object_id": "failover-obj",
+                "chunk_index": 0,
+                "size": 2048,
+                "checksum": "hashfailover",
+                "replicas": ["worker1", "worker3"],
+            },
+        )
+        primary_db.set_last_txid(7)
+
+        obj = primary_db.get_object("failover-obj")
+        self.assertIsNotNone(obj)
+        self.assertEqual(obj["custom_metadata"]["source"], "standby")
+        chunks = primary_db.get_chunks_for_object("failover-obj")
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(set(chunks[0]["replicas"]), {"worker1", "worker3"})
+        self.assertEqual(primary_db.get_last_txid(), 7)
 
 
 if __name__ == "__main__":

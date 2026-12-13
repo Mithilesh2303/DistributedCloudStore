@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import hashlib
+import httpx
 import json
 import logging
 from typing import Any, Dict, List, Optional
@@ -54,15 +55,47 @@ logging.basicConfig(
 logger = logging.getLogger("controller.api")
 
 db = Database(config.DATABASE_PATH)
-journal_client = JournalClient(config.JOURNAL_NODES)
+journal_client = JournalClient(config.JOURNAL_NODES, on_commit=db.set_last_txid)
 manager = ClusterManager(db, journal_client=journal_client)
+
+
+async def _demote_peer_if_active():
+    """Ensure Standby steps down cleanly when Primary recovers to avoid split-brain."""
+    if not config.STANDBY_CONTROLLER_URL:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=2.5) as client:
+            health = await client.get(f"{config.STANDBY_CONTROLLER_URL}/health")
+            if health.status_code == 200 and health.json().get("role") == "ACTIVE":
+                logger.info("Standby controller is currently ACTIVE; requesting graceful demotion...")
+                demote = await client.post(f"{config.STANDBY_CONTROLLER_URL}/internal/ha/demote")
+                if demote.status_code == 200:
+                    logger.info("Standby controller demoted back to STANDBY.")
+    except Exception as e:
+        logger.debug("Peer standby check skipped/unreachable: %s", e)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup
     logger.info("Starting Controller service (Role: %s)...", config.CONTROLLER_ROLE)
+    await _demote_peer_if_active()
+
+    local_txid = db.get_last_txid()
     await journal_client.initialize()
+    if local_txid is None:
+        db.set_last_txid(journal_client.current_txid)
+    elif journal_client.current_txid > local_txid:
+        missed = await journal_client.fetch_edits_since(local_txid)
+        replayed = 0
+        for edit in missed:
+            if edit["txid"] > local_txid:
+                db.apply_edit(edit["op"], edit.get("data", {}))
+                local_txid = edit["txid"]
+                db.set_last_txid(local_txid)
+                replayed += 1
+        logger.info("Caught up %d missed failover transaction(s) from JournalNodes (txid=%d).", replayed, local_txid)
+
     await manager.start()
     yield
     # Shutdown

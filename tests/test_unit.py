@@ -88,6 +88,13 @@ class TestDatabase(unittest.TestCase):
         self.assertEqual(updated["custom_metadata"]["env"], "prod")
         self.assertEqual(updated["custom_metadata"]["author"], "mithilesh")
 
+        # Delete metadata key via null value
+        deleted_meta = self.db.update_object_metadata(
+            obj_id, {"env": None}, "2026-11-16T12:06:00Z"
+        )
+        self.assertNotIn("env", deleted_meta["custom_metadata"])
+        self.assertEqual(deleted_meta["custom_metadata"]["author"], "mithilesh")
+
         # List objects
         obj_list, total = self.db.list_objects(limit=10, offset=0)
         self.assertEqual(total, 1)

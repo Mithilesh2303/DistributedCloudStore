@@ -209,6 +209,28 @@ services:
       - controller
     restart: unless-stopped
 
+  # --------------------------------------------------------------------------
+  # Client Web UI (HA-Aware Storage Console on http://localhost:3000)
+  # --------------------------------------------------------------------------
+  client-ui:
+    build:
+      context: ./client_ui
+      dockerfile: Dockerfile
+    container_name: client-ui
+    ports:
+      - "3000:3000"
+    environment:
+      - UI_HOST=0.0.0.0
+      - UI_PORT=3000
+      - CONTROLLER_URLS=http://controller:8000,http://standby-controller:8000
+      - JOURNAL_NODES=http://journalnode1:8010,http://journalnode2:8010,http://journalnode3:8010
+    networks:
+      - storage-net
+    depends_on:
+      - controller
+      - standby-controller
+    restart: unless-stopped
+
 volumes:
   controller_data:
   standby_controller_data:

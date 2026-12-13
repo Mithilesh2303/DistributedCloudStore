@@ -84,6 +84,14 @@ class Database:
                     );
                     """
                 )
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS ha_meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    );
+                    """
+                )
                 conn.commit()
                 logger.info("Database initialized at %s", self.db_path)
 
@@ -222,7 +230,11 @@ class Database:
                     return None
                 existing_data = dict(row)
                 existing_meta = json.loads(existing_data["custom_metadata"]) if existing_data.get("custom_metadata") else {}
-                existing_meta.update(custom_metadata)
+                for k, v in custom_metadata.items():
+                    if v is None:
+                        existing_meta.pop(k, None)
+                    else:
+                        existing_meta[k] = v
 
                 cursor.execute(
                     """
@@ -394,3 +406,114 @@ class Database:
                     """
                 )
                 return {row["worker_id"]: row["cnt"] for row in cursor.fetchall()}
+
+    # --- HA Sync & Replay Support ---
+    def get_last_txid(self) -> Optional[int]:
+        with self._lock:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT value FROM ha_meta WHERE key = 'last_txid';")
+                row = cursor.fetchone()
+                return int(row["value"]) if row else None
+
+    def set_last_txid(self, txid: int):
+        with self._lock:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    INSERT INTO ha_meta (key, value) VALUES ('last_txid', ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                    """,
+                    (str(txid),),
+                )
+                conn.commit()
+
+    def apply_edit(self, op: str, data: Dict[str, Any]):
+        """Replay a committed EditLog transaction into local SQLite state."""
+        with self._lock:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                if op == "OP_CREATE_OBJECT":
+                    cursor.execute(
+                        """
+                        INSERT OR REPLACE INTO objects (
+                            object_id, name, size, content_type, created_at, modified_at, checksum, total_chunks, custom_metadata
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            data["object_id"],
+                            data["name"],
+                            data["size"],
+                            data["content_type"],
+                            data["created_at"],
+                            data.get("modified_at", data["created_at"]),
+                            data["checksum"],
+                            data["total_chunks"],
+                            json.dumps(data.get("custom_metadata", {})),
+                        ),
+                    )
+                elif op == "OP_ADD_CHUNK":
+                    obj_id = data.get("object_id") or (
+                        data["chunk_id"].rsplit("_chunk_", 1)[0] if "_chunk_" in data["chunk_id"] else ""
+                    )
+                    cursor.execute(
+                        """
+                        INSERT OR REPLACE INTO chunks (chunk_id, object_id, chunk_index, size, checksum)
+                        VALUES (?, ?, ?, ?, ?);
+                        """,
+                        (
+                            data["chunk_id"],
+                            obj_id,
+                            data["chunk_index"],
+                            data["size"],
+                            data["checksum"],
+                        ),
+                    )
+                    for worker_id in data.get("replicas", []):
+                        cursor.execute(
+                            "INSERT OR IGNORE INTO chunk_replicas (chunk_id, worker_id) VALUES (?, ?);",
+                            (data["chunk_id"], worker_id),
+                        )
+                elif op == "OP_UPDATE_METADATA":
+                    obj_id = data["object_id"]
+                    cursor.execute("SELECT custom_metadata FROM objects WHERE object_id = ?;", (obj_id,))
+                    row = cursor.fetchone()
+                    if row:
+                        meta = json.loads(row["custom_metadata"]) if row["custom_metadata"] else {}
+                        for k, v in data.get("custom_metadata", {}).items():
+                            if v is None:
+                                meta.pop(k, None)
+                            else:
+                                meta[k] = v
+                        cursor.execute(
+                            "UPDATE objects SET custom_metadata = ?, modified_at = ? WHERE object_id = ?;",
+                            (json.dumps(meta), data.get("modified_at", ""), obj_id),
+                        )
+                elif op == "OP_DELETE_OBJECT":
+                    cursor.execute("DELETE FROM objects WHERE object_id = ?;", (data["object_id"],))
+                elif op == "OP_ADD_REPLICA":
+                    cursor.execute(
+                        "INSERT OR IGNORE INTO chunk_replicas (chunk_id, worker_id) VALUES (?, ?);",
+                        (data["chunk_id"], data["worker_id"]),
+                    )
+                elif op == "OP_REMOVE_REPLICA":
+                    cursor.execute(
+                        "DELETE FROM chunk_replicas WHERE chunk_id = ? AND worker_id = ?;",
+                        (data["chunk_id"], data["worker_id"]),
+                    )
+                elif op == "OP_REGISTER_WORKER":
+                    now = time.time()
+                    cursor.execute(
+                        """
+                        INSERT INTO workers (worker_id, host, port, status, last_heartbeat, registered_at)
+                        VALUES (?, ?, ?, 'HEALTHY', ?, ?)
+                        ON CONFLICT(worker_id) DO UPDATE SET
+                            host = excluded.host,
+                            port = excluded.port,
+                            status = 'HEALTHY',
+                            last_heartbeat = excluded.last_heartbeat;
+                        """,
+                        (data["worker_id"], data["host"], data["port"], now, now),
+                    )
+                conn.commit()

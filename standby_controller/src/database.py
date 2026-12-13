@@ -139,7 +139,11 @@ class StandbyDatabase:
                     row = cursor.fetchone()
                     if row:
                         meta = json.loads(row["custom_metadata"]) if row["custom_metadata"] else {}
-                        meta.update(data.get("custom_metadata", {}))
+                        for k, v in data.get("custom_metadata", {}).items():
+                            if v is None:
+                                meta.pop(k, None)
+                            else:
+                                meta[k] = v
                         cursor.execute(
                             """
                             UPDATE objects
@@ -419,7 +423,11 @@ class StandbyDatabase:
                     return None
                 existing_data = dict(row)
                 existing_meta = json.loads(existing_data["custom_metadata"]) if existing_data.get("custom_metadata") else {}
-                existing_meta.update(custom_metadata)
+                for k, v in custom_metadata.items():
+                    if v is None:
+                        existing_meta.pop(k, None)
+                    else:
+                        existing_meta[k] = v
 
                 cursor.execute(
                     """

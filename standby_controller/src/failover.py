@@ -32,11 +32,20 @@ class FailoverManager:
         self.is_promoted = False
 
     async def start(self):
+        if self.client.is_closed:
+            self.client = httpx.AsyncClient(timeout=2.0)
         self._running = True
         self.last_healthy_time = time.time()
-        self._monitor_task = asyncio.create_task(self._monitor_loop())
+        if not self._monitor_task or self._monitor_task.done():
+            self._monitor_task = asyncio.create_task(self._monitor_loop())
         logger.info("FailoverManager active monitoring on %s (timeout: %.1fs)",
                     self.active_url, config.FAILOVER_TIMEOUT)
+
+    async def reset_to_standby(self):
+        """Reset failover state and resume monitoring Primary after yielding leadership."""
+        self.is_promoted = False
+        await self.start()
+        logger.info("FailoverManager reset to STANDBY monitoring mode.")
 
     async def stop(self):
         self._running = False

@@ -30,6 +30,10 @@ class StandbyClusterManager:
         self._watchdog_task: Optional[asyncio.Task] = None
 
     async def start(self):
+        if self._running:
+            return
+        if self.client.is_closed:
+            self.client = httpx.AsyncClient(timeout=10.0)
         self._running = True
         self._watchdog_task = asyncio.create_task(self._watchdog_loop())
         logger.info("StandbyClusterManager background watchdog started.")

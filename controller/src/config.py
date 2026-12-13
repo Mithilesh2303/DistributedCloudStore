@@ -13,6 +13,7 @@ PORT = int(os.getenv("CONTROLLER_PORT", 8000))
 
 # High Availability (HA) & Journaling configuration
 CONTROLLER_ROLE = os.getenv("CONTROLLER_ROLE", "ACTIVE")
+STANDBY_CONTROLLER_URL = os.getenv("STANDBY_CONTROLLER_URL", "http://standby-controller:8000").rstrip("/")
 JOURNAL_NODES = [
     url.strip()
     for url in os.getenv("JOURNAL_NODES", "").split(",")

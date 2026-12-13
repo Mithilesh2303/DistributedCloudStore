@@ -26,6 +26,7 @@ try:
     from standby_controller.src.checkpoint import FSImageManager
     from standby_controller.src.database import StandbyDatabase
     from standby_controller.src.failover import FailoverManager
+    from standby_controller.src.journal_client import JournalClient
     from standby_controller.src.manager import StandbyClusterManager
     from standby_controller.src.models import (
         ErrorResponse,
@@ -40,6 +41,7 @@ except (ImportError, ModuleNotFoundError):
     from src.checkpoint import FSImageManager
     from src.database import StandbyDatabase
     from src.failover import FailoverManager
+    from src.journal_client import JournalClient
     from src.manager import StandbyClusterManager
     from src.models import (
         ErrorResponse,
@@ -63,13 +65,22 @@ state = {
 db = StandbyDatabase(config.DATABASE_PATH)
 fsimage_mgr = FSImageManager(config.FSIMAGE_DIR, config.JOURNAL_NODES)
 syncer = EditLogSyncer(db, fsimage_mgr)
-cluster_manager = StandbyClusterManager(db)
+
+
+def _advance_syncer_txid(txid: int):
+    if txid > syncer.last_applied_txid:
+        syncer.last_applied_txid = txid
+
+
+journal_client = JournalClient(config.JOURNAL_NODES, on_commit=_advance_syncer_txid)
+cluster_manager = StandbyClusterManager(db, journal_client=journal_client)
 
 
 async def on_promoted_to_active():
     """Callback when promoted from STANDBY to ACTIVE."""
+    await journal_client.initialize(min_txid=syncer.last_applied_txid)
     state["role"] = "ACTIVE"
-    logger.info("Starting cluster watchdog as ACTIVE controller...")
+    logger.info("Starting cluster watchdog as ACTIVE controller (txid=%d)...", journal_client.current_txid)
     await cluster_manager.start()
 
 
@@ -90,6 +101,7 @@ async def lifespan(app: FastAPI):
     await syncer.stop()
     if state["role"] == "ACTIVE":
         await cluster_manager.stop()
+    await journal_client.close()
 
 
 app = FastAPI(
@@ -146,6 +158,22 @@ async def trigger_failover():
     await failover_mgr.promote()
     return {
         "status": "promoted",
+        "role": state["role"],
+        "last_applied_txid": syncer.last_applied_txid,
+    }
+
+
+@app.post("/internal/ha/demote")
+async def demote_to_standby():
+    """Gracefully step down from ACTIVE back to STANDBY when Primary recovers."""
+    if state["role"] != "STANDBY":
+        logger.info("Demoting Standby Controller back to STANDBY role...")
+        state["role"] = "STANDBY"
+        await cluster_manager.stop()
+    await syncer.sync_once()
+    await failover_mgr.reset_to_standby()
+    return {
+        "status": "demoted",
         "role": state["role"],
         "last_applied_txid": syncer.last_applied_txid,
     }
@@ -251,6 +279,7 @@ async def upload_object(
         worker_ids = [w["worker_id"] for w in chosen_workers]
         stored_chunks_info.append({
             "chunk_id": item["chunk_id"],
+            "object_id": object_id,
             "chunk_index": item["chunk_index"],
             "size": item["size"],
             "checksum": item["checksum"],
@@ -279,6 +308,13 @@ async def upload_object(
             checksum=ch["checksum"],
             replicas=ch["replicas"],
         )
+
+    try:
+        await journal_client.log_edit("OP_CREATE_OBJECT", created_obj)
+        for ch in stored_chunks_info:
+            await journal_client.log_edit("OP_ADD_CHUNK", ch)
+    except Exception as e:
+        logger.warning("Failed to log promoted object upload to journal: %s", e)
 
     return {**created_obj, "chunks": stored_chunks_info}
 
@@ -337,6 +373,14 @@ async def update_object_metadata(object_id: str, request: Request):
     updated = db.update_object_metadata(object_id, body, now_iso)
     if not updated:
         raise HTTPException(status_code=404, detail=f"Object {object_id} not found")
+    try:
+        await journal_client.log_edit("OP_UPDATE_METADATA", {
+            "object_id": object_id,
+            "custom_metadata": body,
+            "modified_at": now_iso,
+        })
+    except Exception as e:
+        logger.warning("Failed to log promoted metadata update to journal: %s", e)
     chunks = db.get_chunks_for_object(object_id)
     return {**updated, "chunks": chunks}
 
@@ -352,6 +396,10 @@ async def delete_object(object_id: str):
     chunks = db.get_chunks_for_object(object_id)
     await cluster_manager.delete_object_chunks(object_id, chunks)
     db.delete_object(object_id)
+    try:
+        await journal_client.log_edit("OP_DELETE_OBJECT", {"object_id": object_id})
+    except Exception as e:
+        logger.warning("Failed to log promoted object deletion to journal: %s", e)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
